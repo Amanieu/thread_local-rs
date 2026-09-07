@@ -179,7 +179,8 @@ impl<T: Send> ThreadLocal<T> {
     /// access the thread local it will never reallocate. The capacity may be rounded up to the
     /// nearest power of two.
     pub fn with_capacity(capacity: usize) -> ThreadLocal<T> {
-        let allocated_buckets = (usize::BITS - capacity.leading_zeros()) as usize;
+        // High-bit capacities yield usize::BITS (64) buckets; the array is BUCKETS (63).
+        let allocated_buckets = ((usize::BITS - capacity.leading_zeros()) as usize).min(BUCKETS);
 
         let mut buckets = [Self::NULL_BUCKET; BUCKETS];
         for (i, bucket) in buckets[..allocated_buckets].iter_mut().enumerate() {
@@ -803,5 +804,18 @@ mod tests {
         fn foo<T: Sync>() {}
         foo::<ThreadLocal<String>>();
         foo::<ThreadLocal<RefCell<String>>>();
+    }
+
+    #[test]
+    fn with_capacity_bucket_count_clamps_to_array() {
+        let n = |cap: usize| ((usize::BITS - cap.leading_zeros()) as usize).min(BUCKETS);
+        assert_eq!(n(0), 0);
+        assert_eq!(n(1), 1);
+        assert_eq!(n(4), 3);
+        assert_eq!(n(1usize << (usize::BITS - 1)), BUCKETS);
+        assert_eq!(n(usize::MAX), BUCKETS);
+        let buckets = [(); BUCKETS];
+        let _ = &buckets[..n(1usize << (usize::BITS - 1))];
+        let _ = &buckets[..n(usize::MAX)];
     }
 }
