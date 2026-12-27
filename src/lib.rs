@@ -20,9 +20,18 @@
 //! only be done if you have mutable access to the `ThreadLocal` object, which
 //! guarantees that you are the only thread currently accessing it.
 //!
-//! Note that since thread IDs are recycled when a thread exits, it is possible
-//! for one thread to retrieve the object of another thread. Since this can only
-//! occur after a thread has exited this does not lead to any race conditions.
+//! Thread IDs remain reserved while any `ThreadLocal` still stores an associated
+//! value. This prevents a new thread from accessing a value still referenced by
+//! a later thread-local destructor on the original thread.
+//!
+//! A long-lived container can therefore retain one value and ID per thread that
+//! initialized a value, including threads that ran sequentially. Memory usage may
+//! grow with thread churn rather than only with peak concurrent thread count.
+//! Retained IDs are global and can also increase bucket allocations in other
+//! containers that have only a few values.
+//! Calling `clear`, consuming values with `into_iter`, or dropping the container
+//! releases its reservations. An ID can be recycled once its thread-local guard and all of
+//! its stored values have released it; IDs are not permanently retired globally.
 //!
 //! # Examples
 //!
@@ -80,6 +89,7 @@ use std::mem::MaybeUninit;
 use std::panic::UnwindSafe;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::Arc;
 use thread_id::Thread;
 
 /// The total number of buckets stored in each thread local.
@@ -101,11 +111,17 @@ pub struct ThreadLocal<T: Send> {
 
 struct Entry<T> {
     present: AtomicBool,
-    value: UnsafeCell<MaybeUninit<T>>,
+    value: UnsafeCell<MaybeUninit<StoredValue<T>>>,
+}
+
+struct StoredValue<T> {
+    // Drop the value before its token, including if its destructor panics.
+    value: T,
+    _thread_id: Arc<thread_id::IdToken>,
 }
 
 impl<T> Entry<T> {
-    fn get_value_cell(&self) -> Option<&UnsafeCell<MaybeUninit<T>>> {
+    fn get_value_cell(&self) -> Option<&UnsafeCell<MaybeUninit<StoredValue<T>>>> {
         self.present.load(Ordering::Acquire).then_some(&self.value)
     }
 
@@ -116,7 +132,7 @@ impl<T> Entry<T> {
         self.get_value_cell()
             // SAFETY: The caller guarantees that there are no concurrent mutable
             // accesses into this value.
-            .map(|cell| unsafe { (&*cell.get()).assume_init_ref() })
+            .map(|cell| unsafe { &(&*cell.get()).assume_init_ref().value })
     }
 }
 
@@ -136,7 +152,9 @@ impl<T> Drop for Entry<T> {
     }
 }
 
-// SAFETY: ThreadLocal is always Sync, even if T isn't
+// SAFETY: A non-Sync value is only accessed by its owning thread. Its ID remains
+// reserved while the value exists, including across application TLS destructors.
+// Shared iteration requires T: Sync; mutable iteration requires exclusive access.
 unsafe impl<T: Send> Sync for ThreadLocal<T> {}
 
 impl<T: Send> Default for ThreadLocal<T> {
@@ -175,9 +193,11 @@ impl<T: Send> ThreadLocal<T> {
         }
     }
 
-    /// Creates a new `ThreadLocal` with an initial capacity. If less than the capacity threads
-    /// access the thread local it will never reallocate. The capacity may be rounded up to the
-    /// nearest power of two.
+    /// Creates a new `ThreadLocal` with an initial capacity, rounded up to the
+    /// nearest power of two. This preallocates buckets for the lowest thread IDs.
+    /// A larger ID can require another bucket even when fewer than `capacity`
+    /// threads have accessed this container, since IDs are shared globally and
+    /// remain reserved by stored values in other containers.
     pub fn with_capacity(capacity: usize) -> ThreadLocal<T> {
         let allocated_buckets = (usize::BITS - capacity.leading_zeros()) as usize;
 
@@ -291,13 +311,17 @@ impl<T: Send> ThreadLocal<T> {
         if let Some(existing) = unsafe { entry.as_ref() } {
             return existing;
         }
+        let data = StoredValue {
+            value: data,
+            _thread_id: thread_id::current_token(),
+        };
         let value_ptr = entry.value.get();
         // SAFETY: No concurrent read accesses are possible as this value has not
         // been initialized until now, and no data races are possible since only
         // the local thread can access this value. The target location of the pointer
         // is valid since it came from the UnsafeCell and a valid initialized value
         // of type `T` is being written into the cell.
-        let data_ref = &*unsafe { &mut *value_ptr }.write(data);
+        let data_ref = &unsafe { &mut *value_ptr }.write(data).value;
         entry.present.store(true, Ordering::Release);
 
         self.values.fetch_add(1, Ordering::Release);
@@ -549,7 +573,7 @@ impl<'a, T: Send> Iterator for IterMut<'a, T> {
             // SAFETY: IterMut has exclusive access to the underlying ThreadLocal
             // and if RawIter::next_mut returns an entry, it's guaranteed to have
             // been initialized.
-            .map(|entry| unsafe { (&mut *entry.value.get()).assume_init_mut() })
+            .map(|entry| unsafe { &mut (&mut *entry.value.get()).assume_init_mut().value })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -587,7 +611,9 @@ impl<T: Send> Iterator for IntoIter<T> {
             let old_value = std::mem::replace(cell, MaybeUninit::uninit());
             // SAFETY: If RawIter returned a non-None result, it means this cell was
             // previously populated and thus has been initialized.
-            unsafe { old_value.assume_init() }
+            // Moving out T also drops this slot's token. IntoIter owns the
+            // container exclusively, so no earlier safe &T can remain live.
+            unsafe { old_value.assume_init().value }
         })
     }
 
@@ -675,6 +701,99 @@ mod tests {
         // bounds (UB caught by Miri). Post-fix exactly one value is present.
         let collected: Vec<u32> = tls.into_iter().map(|b| *b).collect();
         assert_eq!(collected, vec![1]);
+    }
+
+    #[test]
+    fn thread_ids_retained_until_values_are_removed() {
+        for removal in 0..3 {
+            let tls = Arc::new(ThreadLocal::new());
+            let created = Arc::new(AtomicUsize::new(0));
+            let mut tokens = Vec::new();
+            for _ in 0..8 {
+                let tls = tls.clone();
+                let created = created.clone();
+                tokens.push(
+                    thread::spawn(move || {
+                        tls.get_or(|| created.fetch_add(1, Relaxed));
+                        Arc::downgrade(&thread_id::current_token())
+                    })
+                    .join()
+                    .unwrap(),
+                );
+            }
+
+            // Sequential threads still need separate slots until their values
+            // are removed, since later TLS destructors may retain references.
+            assert_eq!(created.load(Relaxed), 8);
+            assert!(tokens.iter().all(|token| token.strong_count() == 1));
+            let mut tls = Arc::try_unwrap(tls).unwrap();
+            assert_eq!(tls.iter_mut().len(), 8);
+            match removal {
+                0 => {
+                    tls.clear();
+                    assert_eq!(tls.iter_mut().len(), 0);
+                }
+                1 => drop(tls),
+                _ => {
+                    let mut values = tls.into_iter();
+                    assert!(values.next().is_some());
+                    assert_eq!(
+                        tokens
+                            .iter()
+                            .filter(|token| token.upgrade().is_none())
+                            .count(),
+                        1
+                    );
+                    drop(values);
+                }
+            }
+
+            // The final token owner releases the ID back to the manager. No
+            // global strong reference keeps IDs permanently reserved.
+            assert!(tokens.iter().all(|token| token.upgrade().is_none()));
+        }
+    }
+
+    #[test]
+    fn value_drops_before_id_token_even_when_panicking() {
+        struct DropCheck {
+            token: std::sync::Weak<thread_id::IdToken>,
+            saw_live_token: Arc<AtomicBool>,
+            should_panic: bool,
+        }
+
+        impl Drop for DropCheck {
+            fn drop(&mut self) {
+                let alive = self.token.upgrade().is_some();
+                self.saw_live_token.store(alive, Relaxed);
+                assert!(alive, "the ID token must outlive the value's destructor");
+                assert!(!self.should_panic, "intentional destructor panic");
+            }
+        }
+
+        for should_panic in [false, true] {
+            let tls = Arc::new(ThreadLocal::new());
+            let saw_live_token = Arc::new(AtomicBool::new(false));
+            let local = tls.clone();
+            let saw = saw_live_token.clone();
+            let token = thread::spawn(move || {
+                local.get_or(|| DropCheck {
+                    token: Arc::downgrade(&thread_id::current_token()),
+                    saw_live_token: saw,
+                    should_panic,
+                });
+                Arc::downgrade(&thread_id::current_token())
+            })
+            .join()
+            .unwrap();
+            assert_eq!(token.strong_count(), 1);
+
+            let tls = Arc::try_unwrap(tls).ok().unwrap();
+            let result = std::panic::catch_unwind(|| drop(tls));
+            assert_eq!(result.is_err(), should_panic);
+            assert!(saw_live_token.load(Relaxed));
+            assert!(token.upgrade().is_none());
+        }
     }
 
     #[test]
